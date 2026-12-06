@@ -177,6 +177,27 @@ struct Layout {
 Layout g_layout;
 bool   g_layoutDirty = true;
 
+// 绘制用的 GDI+ 对象缓存。Paint 每秒执行约 100 次，这些对象每帧重建
+// 会产生大量临时资源，且参数固定不变，因此只创建一次。
+Gdiplus::StringFormat* g_textFormat = nullptr;
+
+// 在 GDI+ 初始化之后创建缓存的绘制对象
+void InitPaintResources()
+{
+    if (g_textFormat == nullptr) {
+        g_textFormat = new Gdiplus::StringFormat();
+        g_textFormat->SetAlignment(Gdiplus::StringAlignmentCenter);
+        g_textFormat->SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g_textFormat->SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    }
+}
+
+void FreePaintResources()
+{
+    delete g_textFormat;
+    g_textFormat = nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // 配置文件读写（settings.ini，与 exe 放在同一目录）
 // ---------------------------------------------------------------------------
@@ -267,6 +288,14 @@ void SaveSettings()
     wchar_t ini[MAX_PATH * 2] = {};
     if (!GetIniPath(ini, _countof(ini))) {
         return;
+    }
+
+    // 写入前以窗口实际位置为准。g_pos 是运行时唯一权威值，
+    // 夹取或拖动后可能已与 g_cfg 不同步，直接写 g_cfg 会存下过期坐标。
+    if (g_posReady) {
+        g_cfg.posX = g_pos.x;
+        g_cfg.posY = g_pos.y;
+        g_cfg.hasPos = true;
     }
 
     WriteIniValue(ini, L"hasPos", g_cfg.hasPos ? 1 : 0);
@@ -382,11 +411,10 @@ int WeekdayIndex(const SYSTEMTIME& st)
     return static_cast<int>((days + 1) % 7);
 }
 
-void BuildTimeText(wchar_t* buf, size_t cch)
+// 时间文本由调用方传入已取好的时间，避免同一帧内时间与日期来自不同时刻。
+// 例如跨日边界时，分别取时间会出现「00:00:00.001 配昨天的日期」。
+void BuildTimeText(const SYSTEMTIME& st, wchar_t* buf, size_t cch)
 {
-    SYSTEMTIME st {};
-    GetLocalPreciseTime(&st);
-
     int hour = st.wHour;
     const wchar_t* suffix = L"";
     if (!g_cfg.hour24) {
@@ -401,11 +429,8 @@ void BuildTimeText(wchar_t* buf, size_t cch)
                hour, st.wMinute, st.wSecond, st.wMilliseconds, suffix);
 }
 
-void BuildDateText(wchar_t* buf, size_t cch)
+void BuildDateText(const SYSTEMTIME& st, wchar_t* buf, size_t cch)
 {
-    SYSTEMTIME st {};
-    GetLocalPreciseTime(&st);
-
     static const wchar_t* const kWeekNames[] = {
         L"星期日", L"星期一", L"星期二", L"星期三",
         L"星期四", L"星期五", L"星期六"
@@ -676,10 +701,17 @@ bool EnsureCanvas(int w, int h)
 // 绘制
 // ---------------------------------------------------------------------------
 
-// 把窗口位置约束在所在显示器的可见区域内，避免拖出屏幕后无法找回
-void ClampPositionToScreen()
+// 把窗口位置约束在可见区域内，避免拖出屏幕后无法找回。
+// 以窗口中心点判定所属显示器：拖到另一块屏幕时，只要窗口主体已进入该屏，
+// 就按该屏的工作区约束，而不是按左上角所在的旧屏幕。
+// 返回位置是否被调整过，调用方可据此决定是否需要回写配置。
+bool ClampPositionToScreen()
 {
-    const RECT workArea = GetWorkAreaAt(g_pos);
+    POINT center {
+        g_pos.x + g_layout.width / 2,
+        g_pos.y + g_layout.height / 2
+    };
+    const RECT workArea = GetWorkAreaAt(center);
 
     const int maxX = static_cast<int>(workArea.right) - g_layout.width;
     const int maxY = static_cast<int>(workArea.bottom) - g_layout.height;
@@ -694,8 +726,13 @@ void ClampPositionToScreen()
 
     // 把坐标夹在 [min, max] 区间内。窗口比工作区还大时 max < min，
     // 此时取 min，保证窗口左上角不会跑到工作区之外。
-    g_pos.x = min(max(curX, minX), max(maxX, minX));
-    g_pos.y = min(max(curY, minY), max(maxY, minY));
+    const int newX = min(max(curX, minX), max(maxX, minX));
+    const int newY = min(max(curY, minY), max(maxY, minY));
+
+    g_pos.x = newX;
+    g_pos.y = newY;
+
+    return newX != curX || newY != curY;
 }
 
 void AddRoundRect(Gdiplus::GraphicsPath* path, float x, float y,
@@ -716,7 +753,7 @@ void AddRoundRect(Gdiplus::GraphicsPath* path, float x, float y,
 
 void Paint()
 {
-    if (!g_hwnd || !g_fontTime || !g_fontDate) {
+    if (!g_hwnd || !g_fontTime || !g_fontDate || !g_textFormat) {
         return;
     }
 
@@ -728,8 +765,11 @@ void Paint()
 
     wchar_t timeBuf[64] = {};
     wchar_t dateBuf[96] = {};
-    BuildTimeText(timeBuf, _countof(timeBuf));
-    BuildDateText(dateBuf, _countof(dateBuf));
+    // 同一帧内只取一次时间，保证时间行与日期行严格对应同一时刻
+    SYSTEMTIME now {};
+    GetLocalPreciseTime(&now);
+    BuildTimeText(now, timeBuf, _countof(timeBuf));
+    BuildDateText(now, dateBuf, _countof(dateBuf));
 
     Gdiplus::Graphics& g = *g_gfx;
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -765,17 +805,12 @@ void Paint()
         }
     }
 
-    Gdiplus::StringFormat format;
-    format.SetAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
     Gdiplus::SolidBrush timeBrush(Gdiplus::Color(255, 240, 245, 250));
-    g.DrawString(timeBuf, -1, g_fontTime, g_layout.timeRect, &format, &timeBrush);
+    g.DrawString(timeBuf, -1, g_fontTime, g_layout.timeRect, g_textFormat, &timeBrush);
 
     if (dateBuf[0] != L'\0') {
         Gdiplus::SolidBrush dateBrush(Gdiplus::Color(210, 165, 175, 190));
-        g.DrawString(dateBuf, -1, g_fontDate, g_layout.dateRect, &format, &dateBrush);
+        g.DrawString(dateBuf, -1, g_fontDate, g_layout.dateRect, g_textFormat, &dateBrush);
     }
 
     if (!g_posReady) {
@@ -796,8 +831,15 @@ void Paint()
         g_posReady = true;
     }
 
-    // 分辨率或字号变化后窗口可能超出可见范围，绘制前统一约束
-    ClampPositionToScreen();
+    // 分辨率、字号或 DPI 变化后窗口可能超出可见范围，绘制前统一约束。
+    // 位置被调整时同步回配置并落盘，避免配置文件里留下超界的坐标。
+    // 夹取只在真正发生位移时返回 true，因此不会造成每帧写盘。
+    if (ClampPositionToScreen()) {
+        g_cfg.posX = g_pos.x;
+        g_cfg.posY = g_pos.y;
+        g_cfg.hasPos = true;
+        SaveSettings();
+    }
 
     HDC screen = GetCachedScreenDC();
     POINT dst { g_pos.x, g_pos.y };
@@ -827,11 +869,39 @@ void SetRedrawEnabled(bool enabled)
 }
 
 // ---------------------------------------------------------------------------
+// 应用图标
+// ---------------------------------------------------------------------------
+
+// 从 exe 内嵌资源加载图标。资源缺失时退回系统默认图标，
+// 避免窗口或托盘出现空白图标。*owned 返回图标是否由本函数创建，
+// 调用方据此决定是否需要 DestroyIcon（系统共享图标不可销毁）。
+HICON LoadAppIcon(int cx, int cy, bool* owned)
+{
+    HICON icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+        cx, cy, LR_DEFAULTCOLOR));
+
+    if (icon != nullptr) {
+        if (owned != nullptr) {
+            *owned = true;
+        }
+        return icon;
+    }
+
+    if (owned != nullptr) {
+        *owned = false;
+    }
+    return LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+}
+
+// ---------------------------------------------------------------------------
 // 托盘图标
 // ---------------------------------------------------------------------------
 
 // 定义在后面的「窗口样式与命令」一节
 void ToggleLock();
+bool AppendSettingsItems(HMENU menu);
+void TrackMenuAtCursor(HMENU menu, HWND hwnd);
 
 NOTIFYICONDATAW g_nid {};
 HICON           g_trayIcon  = nullptr;
@@ -839,11 +909,11 @@ HICON           g_trayIcon  = nullptr;
 bool            g_trayIconOwned = false;
 bool            g_trayAdded = false;
 
-// 托盘菜单命令，与窗口菜单的 ID 段错开，避免混淆
+// 托盘菜单命令。设置项与窗口菜单共用 MenuCommand 的 1000 段，
+// 这里只保留托盘独有的两项，避免同一功能出现两套命令 ID。
 enum TrayCommand : UINT {
     kTrayShowHide = 2001,
-    kTrayLock     = 2002,
-    kTrayExit     = 2003,
+    kTrayExit     = 2002,
 };
 
 void UpdateTrayTip()
@@ -855,8 +925,10 @@ void UpdateTrayTip()
     // 提示文字显示当前时间，鼠标悬停即可查看，无需看悬浮窗
     wchar_t timeText[64] = {};
     wchar_t dateText[96] = {};
-    BuildTimeText(timeText, _countof(timeText));
-    BuildDateText(dateText, _countof(dateText));
+    SYSTEMTIME now {};
+    GetLocalPreciseTime(&now);
+    BuildTimeText(now, timeText, _countof(timeText));
+    BuildDateText(now, dateText, _countof(dateText));
 
     if (dateText[0] != L'\0') {
         swprintf_s(g_nid.szTip, L"%s\n%s", timeText, dateText);
@@ -871,18 +943,10 @@ void UpdateTrayTip()
 bool AddTrayIcon(HWND hwnd)
 {
     if (g_trayIcon == nullptr) {
-        // 从 exe 内嵌资源加载，尺寸取系统小图标，适配不同 DPI
-        g_trayIcon = static_cast<HICON>(LoadImageW(
-            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR));
-        g_trayIconOwned = (g_trayIcon != nullptr);
-
-        // 资源缺失时退回系统默认图标，避免托盘出现空白占位方块
-        if (g_trayIcon == nullptr) {
-            g_trayIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
-            g_trayIconOwned = false;
-        }
+        // 尺寸取系统小图标，适配不同 DPI
+        g_trayIcon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON),
+                                 GetSystemMetrics(SM_CYSMICON),
+                                 &g_trayIconOwned);
     }
 
     g_nid = {};
@@ -894,7 +958,9 @@ bool AddTrayIcon(HWND hwnd)
     g_nid.hIcon = g_trayIcon;
 
     wchar_t timeText[64] = {};
-    BuildTimeText(timeText, _countof(timeText));
+    SYSTEMTIME now {};
+    GetLocalPreciseTime(&now);
+    BuildTimeText(now, timeText, _countof(timeText));
     swprintf_s(g_nid.szTip, L"%s", timeText);
 
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
@@ -920,6 +986,8 @@ void RemoveTrayIcon()
     }
 }
 
+// 托盘菜单：包含完整的设置项，锁定状态下也能直接修改设置，
+// 无需先解锁再右键窗口。顶部额外提供显隐切换与退出。
 void ShowTrayMenu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -927,22 +995,20 @@ void ShowTrayMenu(HWND hwnd)
         return;
     }
 
-    AppendMenuW(menu, MF_STRING, kTrayShowHide, L"显示/隐藏悬浮窗");
-    AppendMenuW(menu, MF_STRING | (g_cfg.locked ? MF_CHECKED : 0), kTrayLock,
-                L"锁定（鼠标穿透）");
+    const bool visible = IsWindowVisible(hwnd) != FALSE;
+    AppendMenuW(menu, MF_STRING | (visible ? MF_CHECKED : 0), kTrayShowHide,
+                visible ? L"隐藏悬浮窗" : L"显示悬浮窗");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    if (!AppendSettingsItems(menu)) {
+        DestroyMenu(menu);
+        return;
+    }
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayExit, L"退出");
 
-    POINT cursor {};
-    GetCursorPos(&cursor);
-
-    // 托盘菜单必须先置前台，否则点击菜单外部时菜单不会消失
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                   cursor.x, cursor.y, 0, hwnd, nullptr);
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-
-    DestroyMenu(menu);
+    TrackMenuAtCursor(menu, hwnd);
 }
 
 // 切换悬浮窗显示状态。隐藏时停掉重绘定时器，显示时恢复并立即重绘一次。
@@ -959,15 +1025,13 @@ void ToggleWindowVisible(HWND hwnd)
     }
 }
 
+// 托盘命令段（2000 起）只包含显隐与退出，其余设置项与窗口菜单共用 1000 段，
+// 因此这里只需处理这两个，其它交给 HandleMenuCommand。
 void HandleTrayCommand(HWND hwnd, UINT id)
 {
     switch (id) {
     case kTrayShowHide:
-        // 切换悬浮窗可见性，隐藏后仍可从托盘菜单找回
         ToggleWindowVisible(hwnd);
-        break;
-    case kTrayLock:
-        ToggleLock();
         break;
     case kTrayExit:
         DestroyWindow(hwnd);
@@ -1033,17 +1097,16 @@ void ResetPosition()
     g_cfg.posY = g_pos.y;
 }
 
-void ShowContextMenu()
+// 向菜单追加全部设置项。窗口右键菜单与托盘菜单共用同一份构建逻辑，
+// 保证两处的选项、顺序与勾选状态始终一致。
+bool AppendSettingsItems(HMENU menu)
 {
-    HMENU menu = CreatePopupMenu();
     HMENU fontMenu = CreatePopupMenu();
     HMENU alphaMenu = CreatePopupMenu();
-
-    if (!menu || !fontMenu || !alphaMenu) {
-        if (fontMenu) DestroyMenu(fontMenu);
-        if (alphaMenu) DestroyMenu(alphaMenu);
-        if (menu) DestroyMenu(menu);
-        return;
+    if (fontMenu == nullptr || alphaMenu == nullptr) {
+        if (fontMenu != nullptr) DestroyMenu(fontMenu);
+        if (alphaMenu != nullptr) DestroyMenu(alphaMenu);
+        return false;
     }
 
     static const wchar_t* const kFontLabels[] = {
@@ -1075,18 +1138,40 @@ void ShowContextMenu()
     AppendMenuW(menu, MF_STRING | (g_cfg.autoStart ? MF_CHECKED : 0), kCmdAutoStart, L"开机自动启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdResetPos, L"恢复默认位置");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
+    return true;
+}
 
+// 在光标处弹出菜单并等待用户选择。
+// 托盘菜单必须先置前台，否则点击菜单外部时菜单不会消失。
+void TrackMenuAtCursor(HMENU menu, HWND hwnd)
+{
     POINT cursor {};
     GetCursorPos(&cursor);
 
-    SetForegroundWindow(g_hwnd);
+    SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-                   cursor.x, cursor.y, 0, g_hwnd, nullptr);
-    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+                   cursor.x, cursor.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
 
     DestroyMenu(menu);
+}
+
+void ShowContextMenu()
+{
+    HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
+        return;
+    }
+
+    if (!AppendSettingsItems(menu)) {
+        DestroyMenu(menu);
+        return;
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
+
+    TrackMenuAtCursor(menu, g_hwnd);
 }
 
 void HandleMenuCommand(UINT id)
@@ -1095,15 +1180,17 @@ void HandleMenuCommand(UINT id)
         g_cfg.fontPx = kFontSizes[id - kCmdFontBase];
         RebuildFonts();
         g_layoutDirty = true;
-        SaveSettings();
+        // 先重绘再保存：字号变化会改变窗口尺寸，Paint 内部会重新夹取位置，
+        // 只有夹取后的坐标才是最终值，此时保存才不会写进过期坐标。
         Paint();
+        SaveSettings();
         return;
     }
 
     if (id >= kCmdAlphaBase && id < kCmdAlphaBase + static_cast<UINT>(kAlphaCount)) {
         g_cfg.bgAlpha = kAlphaLevels[id - kCmdAlphaBase];
-        SaveSettings();
         Paint();
+        SaveSettings();
         return;
     }
 
@@ -1141,6 +1228,23 @@ void HandleMenuCommand(UINT id)
         return;
     }
 
+    // 与上面两处一致：先重绘让位置夹取生效，再保存最终坐标
+    Paint();
+    SaveSettings();
+}
+
+// 结束拖拽：约束位置、保存并重绘。三处退出路径共用，避免逻辑分叉。
+void FinishDrag()
+{
+    g_dragging = false;
+    ReleaseCapture();
+
+    // 松开时才约束位置，拖动过程中不夹取以便跨显示器移动
+    ClampPositionToScreen();
+
+    g_cfg.hasPos = true;
+    g_cfg.posX = g_pos.x;
+    g_cfg.posY = g_pos.y;
     SaveSettings();
     Paint();
 }
@@ -1198,7 +1302,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_COMMAND:
-        // 托盘菜单命令使用 2000 段，窗口菜单使用 1000 段
+        // 托盘菜单里既有 2000 段的托盘专属项，也有 1000 段的共用设置项，
+        // 因此按 ID 段分别交给对应处理函数。
         if (LOWORD(wParam) >= 2000) {
             HandleTrayCommand(hwnd, LOWORD(wParam));
         } else {
@@ -1230,12 +1335,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // 若左键已在窗口外抬起，WM_LBUTTONUP 不会送达本窗口，
             // 这里主动校验按键状态，避免拖拽状态卡死导致窗口跟随鼠标乱跑。
             if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                g_dragging = false;
-                ReleaseCapture();
-                g_cfg.hasPos = true;
-                g_cfg.posX = g_pos.x;
-                g_cfg.posY = g_pos.y;
-                SaveSettings();
+                FinishDrag();
                 return 0;
             }
 
@@ -1243,7 +1343,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             GetCursorPos(&cursor);
             g_pos.x = g_dragOrigin.x + (cursor.x - g_dragCursor.x);
             g_pos.y = g_dragOrigin.y + (cursor.y - g_dragCursor.y);
-            ClampPositionToScreen();
+            // 拖动过程中不夹取位置。夹取是按窗口左上角所在显示器计算的，
+            // 一旦夹住就无法把窗口拖到另一块屏幕。松开时再统一约束。
             Paint();
         }
         return 0;
@@ -1251,22 +1352,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_CAPTURECHANGED:
         // 捕获被系统或其他窗口夺走时结束拖拽，防止状态残留
         if (g_dragging) {
-            g_dragging = false;
-            g_cfg.hasPos = true;
-            g_cfg.posX = g_pos.x;
-            g_cfg.posY = g_pos.y;
-            SaveSettings();
+            FinishDrag();
         }
         return 0;
 
     case WM_LBUTTONUP:
         if (g_dragging) {
-            g_dragging = false;
-            ReleaseCapture();
-            g_cfg.hasPos = true;
-            g_cfg.posX = g_pos.x;
-            g_cfg.posY = g_pos.y;
-            SaveSettings();
+            FinishDrag();
         }
         return 0;
 
@@ -1304,7 +1396,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         RebuildFonts(newDpi);
         g_layoutDirty = true;
 
-        // 系统同时给出建议的新窗口位置与尺寸，采用它可避免窗口跨越缩放边界
+        // 系统同时给出建议的新窗口位置与尺寸。窗口是 WS_POPUP 且尺寸完全由
+        // 文字布局决定（见 ComputeLayout），因此只采用建议位置，尺寸交由布局重算。
         const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
         if (suggested != nullptr) {
             g_pos.x = suggested->left;
@@ -1366,6 +1459,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         MessageBoxW(nullptr, L"GDI+ 初始化失败，程序无法启动。", kAppTitle, MB_ICONERROR);
         return 1;
     }
+    InitPaintResources();
 
     LoadSettings();
     // 先清理更名前的旧自启项，再读取当前状态，避免读到残留的旧值
@@ -1380,14 +1474,12 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
     wc.lpszClassName = kClassName;
     // 窗口图标取自 exe 内嵌资源，任务栏、Alt+Tab 与窗口缩略图都会使用它
-    wc.hIcon = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                            GetSystemMetrics(SM_CXICON),
-                                            GetSystemMetrics(SM_CYICON),
-                                            LR_DEFAULTCOLOR));
-    wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                              GetSystemMetrics(SM_CXSMICON),
-                                              GetSystemMetrics(SM_CYSMICON),
-                                              LR_DEFAULTCOLOR));
+    bool iconOwned = false;
+    bool iconSmOwned = false;
+    wc.hIcon = LoadAppIcon(GetSystemMetrics(SM_CXICON),
+                           GetSystemMetrics(SM_CYICON), &iconOwned);
+    wc.hIconSm = LoadAppIcon(GetSystemMetrics(SM_CXSMICON),
+                             GetSystemMetrics(SM_CYSMICON), &iconSmOwned);
 
     if (!RegisterClassExW(&wc)) {
         MessageBoxW(nullptr, L"窗口类注册失败，程序无法启动。", kAppTitle, MB_ICONERROR);
@@ -1428,10 +1520,24 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
 
     ReleaseCanvas();
     ReleaseCachedScreenDC();
+    FreePaintResources();
     delete g_fontTime;
     g_fontTime = nullptr;
     delete g_fontDate;
     g_fontDate = nullptr;
+
+    // 窗口类持有的图标句柄需在注销类之后释放，否则类仍引用它们。
+    // 只释放由本进程创建的图标，回退用的系统共享图标不可销毁。
+    HICON classIcon = wc.hIcon;
+    HICON classIconSm = wc.hIconSm;
+    UnregisterClassW(kClassName, hInstance);
+    if (iconOwned && classIcon != nullptr) {
+        DestroyIcon(classIcon);
+    }
+    if (iconSmOwned && classIconSm != nullptr && classIconSm != classIcon) {
+        DestroyIcon(classIconSm);
+    }
+
     Gdiplus::GdiplusShutdown(g_gdiToken);
 
     if (mutex != nullptr) {

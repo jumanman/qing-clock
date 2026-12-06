@@ -49,8 +49,11 @@ if not exist "%OUT%" mkdir "%OUT%"
 
 echo [2/4] Compiling main.cpp ...
 
+rem Compile only. Linking happens below with the version resource,
+rem so the resource is always part of the final binary.
+rem /WX turns warnings into errors, matching package.bat and CI.
 pushd "%ROOT%"
-cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /DUNICODE /D_UNICODE main.cpp /Fo"%OUT%\main.obj" /Fe"%EXE%" /link /SUBSYSTEM:WINDOWS
+cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /O2 /DUNICODE /D_UNICODE /c main.cpp /Fo"%OUT%\main.obj"
 set "CL_RESULT=!errorlevel!"
 popd
 
