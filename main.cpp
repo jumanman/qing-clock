@@ -92,6 +92,7 @@ enum MenuCommand : UINT {
     kCmdAutoStart,
     kCmdResetPos,
     kCmdExit,
+    kCmdShowMs,
     kCmdFontBase  = 1100,
     kCmdAlphaBase = 1200,
 };
@@ -106,6 +107,7 @@ struct Settings {
     int  posY      = 0;
     bool showDate  = true;
     bool showWeek  = true;
+    bool showMs    = true;
     bool hour24    = true;
     int  fontPx    = 26;
     int  bgAlpha   = 180;
@@ -272,6 +274,7 @@ void LoadSettings()
     if (ReadIniValue(ini, L"posY", &v))     g_cfg.posY     = v;
     if (ReadIniValue(ini, L"showDate", &v)) g_cfg.showDate = (v != 0);
     if (ReadIniValue(ini, L"showWeek", &v)) g_cfg.showWeek = (v != 0);
+    if (ReadIniValue(ini, L"showMs", &v))   g_cfg.showMs   = (v != 0);
     if (ReadIniValue(ini, L"hour24", &v))   g_cfg.hour24   = (v != 0);
     if (ReadIniValue(ini, L"fontPx", &v))   g_cfg.fontPx   = v;
     if (ReadIniValue(ini, L"bgAlpha", &v))  g_cfg.bgAlpha  = v;
@@ -303,6 +306,7 @@ void SaveSettings()
     WriteIniValue(ini, L"posY", g_cfg.posY);
     WriteIniValue(ini, L"showDate", g_cfg.showDate ? 1 : 0);
     WriteIniValue(ini, L"showWeek", g_cfg.showWeek ? 1 : 0);
+    WriteIniValue(ini, L"showMs", g_cfg.showMs ? 1 : 0);
     WriteIniValue(ini, L"hour24", g_cfg.hour24 ? 1 : 0);
     WriteIniValue(ini, L"fontPx", g_cfg.fontPx);
     WriteIniValue(ini, L"bgAlpha", g_cfg.bgAlpha);
@@ -425,8 +429,12 @@ void BuildTimeText(const SYSTEMTIME& st, wchar_t* buf, size_t cch)
         }
     }
 
-    swprintf_s(buf, cch, L"%02d:%02d:%02d.%03d%s",
-               hour, st.wMinute, st.wSecond, st.wMilliseconds, suffix);
+    if (g_cfg.showMs) {
+        swprintf_s(buf, cch, L"%02d:%02d:%02d.%03d%s",
+                   hour, st.wMinute, st.wSecond, st.wMilliseconds, suffix);
+    } else {
+        swprintf_s(buf, cch, L"%02d:%02d:%02d%s", hour, st.wMinute, st.wSecond, suffix);
+    }
 }
 
 void BuildDateText(const SYSTEMTIME& st, wchar_t* buf, size_t cch)
@@ -531,8 +539,14 @@ void ComputeLayout(Gdiplus::Graphics& g, Layout* L)
     // 日期行在「日期」或「星期」任一开启时都要占位
     const bool hasSubLine = g_cfg.showDate || g_cfg.showWeek;
 
-    // 用固定宽度的模板串测量，实际内容宽度不会超过模板，窗口尺寸因此保持稳定
-    const wchar_t* timeTemplate = g_cfg.hour24 ? L"00:00:00.000" : L"00:00:00.000 上午";
+    // 用固定宽度的模板串测量，实际内容宽度不会超过模板，窗口尺寸因此保持稳定。
+    // 模板与 BuildTimeText 的输出格式保持一致，否则隐藏毫秒后窗口会留白。
+    const wchar_t* timeTemplate;
+    if (g_cfg.showMs) {
+        timeTemplate = g_cfg.hour24 ? L"00:00:00.000" : L"00:00:00.000 上午";
+    } else {
+        timeTemplate = g_cfg.hour24 ? L"00:00:00" : L"00:00:00 上午";
+    }
     const wchar_t* subTemplate;
     if (g_cfg.showDate && g_cfg.showWeek) {
         subTemplate = L"0000-00-00 星期三";
@@ -987,7 +1001,9 @@ void RemoveTrayIcon()
 }
 
 // 托盘菜单：包含完整的设置项，锁定状态下也能直接修改设置，
-// 无需先解锁再右键窗口。顶部额外提供显隐切换与退出。
+// 无需先解锁再右键窗口。
+// 首项「显示/隐藏悬浮窗」是动作而非设置，固定文案且不带勾选，
+// 否则它的文字与勾选会随窗口可见性变化，看起来像下面设置项的状态。
 void ShowTrayMenu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -996,7 +1012,7 @@ void ShowTrayMenu(HWND hwnd)
     }
 
     const bool visible = IsWindowVisible(hwnd) != FALSE;
-    AppendMenuW(menu, MF_STRING | (visible ? MF_CHECKED : 0), kTrayShowHide,
+    AppendMenuW(menu, MF_STRING, kTrayShowHide,
                 visible ? L"隐藏悬浮窗" : L"显示悬浮窗");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -1127,6 +1143,7 @@ bool AppendSettingsItems(HMENU menu)
 
     AppendMenuW(menu, MF_STRING | (g_cfg.showDate ? MF_CHECKED : 0), kCmdShowDate, L"显示日期");
     AppendMenuW(menu, MF_STRING | (g_cfg.showWeek ? MF_CHECKED : 0), kCmdShowWeek, L"显示星期");
+    AppendMenuW(menu, MF_STRING | (g_cfg.showMs ? MF_CHECKED : 0), kCmdShowMs, L"显示毫秒");
     AppendMenuW(menu, MF_STRING | (g_cfg.hour24 ? MF_CHECKED : 0), kCmdHour24, L"24 小时制");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fontMenu), L"字号");
@@ -1201,6 +1218,10 @@ void HandleMenuCommand(UINT id)
         break;
     case kCmdShowWeek:
         g_cfg.showWeek = !g_cfg.showWeek;
+        g_layoutDirty = true;
+        break;
+    case kCmdShowMs:
+        g_cfg.showMs = !g_cfg.showMs;
         g_layoutDirty = true;
         break;
     case kCmdHour24:
