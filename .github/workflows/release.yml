@@ -1,0 +1,195 @@
+name: Release
+
+# 推送形如 v1.0.0 的标签时自动构建多架构包并创建 Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            vcvars: vcvars64.bat
+          - arch: x86
+            vcvars: vcvars32.bat
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 定位编译环境
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            Write-Error "未找到 vswhere"
+            exit 1
+          }
+          $vsPath = & $vswhere -latest -products * `
+                     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                     -property installationPath
+          if (-not $vsPath) {
+            Write-Error "未找到 Visual Studio C++ 生成工具"
+            exit 1
+          }
+          "path=$vsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 编译并链接
+        shell: pwsh
+        run: |
+          $vcvars = "${{ steps.vs.outputs.path }}\VC\Auxiliary\Build\${{ matrix.vcvars }}"
+          New-Item -ItemType Directory -Path build -Force | Out-Null
+
+          # 分两步编译链接，以便链接阶段应用 /PDBALTPATH 剥离本机路径
+          $compile = "call `"$vcvars`" >nul && cl /nologo /std:c++17 /utf-8 /EHsc " +
+                     "/W4 /WX /O2 /DUNICODE /D_UNICODE /c main.cpp /Fo:build\main.obj"
+          cmd /c $compile
+          if ($LASTEXITCODE -ne 0) { Write-Error "编译失败"; exit 1 }
+
+          $rc = "call `"$vcvars`" >nul && rc /nologo /fo build\version.res version.rc"
+          cmd /c $rc
+          if ($LASTEXITCODE -ne 0) { Write-Error "版本资源编译失败"; exit 1 }
+
+          # /PDBALTPATH 让调试信息只记录文件名，不记录构建机的绝对路径
+          $link = "call `"$vcvars`" >nul && link /nologo /SUBSYSTEM:WINDOWS " +
+                  "/OUT:build\LightClock.exe /PDBALTPATH:%_PDB% /RELEASE " +
+                  "build\main.obj build\version.res " +
+                  "gdiplus.lib winmm.lib user32.lib gdi32.lib advapi32.lib"
+          cmd /c $link
+          if ($LASTEXITCODE -ne 0) { Write-Error "链接失败"; exit 1 }
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $exe = "build\LightClock.exe"
+          if (-not (Test-Path $exe)) { Write-Error "未生成可执行文件"; exit 1 }
+
+          $size = (Get-Item $exe).Length
+          $ver = (Get-Item $exe).VersionInfo
+          Write-Host "产物大小: $size 字节"
+          Write-Host "文件版本: $($ver.FileVersion)"
+
+          # 确认没有把本机绝对路径打进二进制
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $uni = [System.Text.Encoding]::Unicode.GetString($bytes)
+          foreach ($p in @('C:\Users', 'C:\a\', 'D:\a\', 'runneradmin', 'AppData')) {
+            if ($ascii.Contains($p) -or $uni.Contains($p)) {
+              Write-Error "产物中发现本机路径泄露: $p"
+              exit 1
+            }
+          }
+          Write-Host "路径泄露检查通过"
+
+      - name: 组装发布目录
+        shell: pwsh
+        run: |
+          $stage = "stage"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "build\LightClock.exe" "$stage\LightClock.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+
+          $version = (Get-Item "build\LightClock.exe").VersionInfo.FileVersion
+          $verShort = ($version -split '\.')[0..2] -join '.'
+          $zipName = "LightClock-$verShort-win-${{ matrix.arch }}.zip"
+
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          Write-Host "已生成 $zipName"
+          "zip=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: pack
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.arch }}
+          path: ${{ steps.pack.outputs.zip }}
+          # 同一运行内重复上传时覆盖，避免名称冲突
+          overwrite: true
+          if-no-files-found: error
+
+  release:
+    name: 创建 Release
+    needs: build
+    # 推送 v* 标签时自动发布；手动触发时同样发布，便于随时出包
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载全部产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+
+      - name: 列出待发布文件
+        run: ls -la dist
+
+      - name: 确定发布标签
+        id: tag
+        shell: bash
+        run: |
+          # 推送标签时直接复用该标签；手动触发时从产物文件名解析版本号并补上 v 前缀
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            ZIP=$(ls dist/*-win-x64.zip | head -n1)
+            VER=$(basename "$ZIP" | sed -E 's/^LightClock-(.*)-win-x64\.zip$/\1/')
+            TAG="v${VER}"
+          fi
+          echo "发布标签: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 删除同版本旧发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # 同版本重复发布时先删掉旧 Release 及其资产，确保发布内容被完整替换，
+          # 而不是在旧资产上叠加。不传 --cleanup-tag，标签保留由工作流重新创建发布。
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "发现已有发布 $TAG，删除后重新创建"
+            gh release delete "$TAG" --repo "${{ github.repository }}" --yes
+          else
+            echo "未发现已有发布 $TAG，将新建"
+          fi
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          # 上一步已删除旧发布，这里总是新建，保证资产与说明都是最新的
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          make_latest: true
+          generate_release_notes: false
+          body: |
+            ## 下载说明
+
+            | 文件 | 适用系统 |
+            | --- | --- |
+            | `*-win-x64.zip` | 64 位 Windows（绝大多数情况选这个） |
+            | `*-win-x86.zip` | 32 位 Windows |
+
+            压缩包内只包含可执行文件与 LICENSE，无调试符号。
+
+            ## 使用方法
+
+            解压后双击 `LightClock.exe` 即可运行。
+            右键悬浮窗打开设置菜单，左键拖动可移动位置。
+
+            配置保存在 exe 同目录的 `settings.ini`，首次修改设置后生成。

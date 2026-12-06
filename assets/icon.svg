@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  轻-Clock 应用图标（矢量设计源文件）
+
+  深色圆角方块 + 表盘 + 时分指针，配色与悬浮窗保持一致：
+    背景  #12141A  (18, 20, 26)
+    表盘  #F0F5FA  (240, 245, 250)
+    指针  #5AAAFF  (90, 170, 255)
+
+  运行时使用 assets/icon.ico，由 tools/make_icon.py 依据本文件的设计渲染生成。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- 圆角底板 -->
+  <rect x="0" y="0" width="256" height="256" rx="60" ry="60" fill="#12141A"/>
+
+  <!-- 表盘外圈 -->
+  <circle cx="128" cy="128" r="82" fill="none" stroke="#F0F5FA" stroke-width="14"/>
+
+  <!-- 12 点、3 点、6 点、9 点刻度 -->
+  <g stroke="#F0F5FA" stroke-width="10" stroke-linecap="round">
+    <line x1="128" y1="62" x2="128" y2="80"/>
+    <line x1="194" y1="128" x2="176" y2="128"/>
+    <line x1="128" y1="194" x2="128" y2="176"/>
+    <line x1="62"  y1="128" x2="80"  y2="128"/>
+  </g>
+
+  <!-- 时针：指向 10 点方向 -->
+  <line x1="128" y1="128" x2="94" y2="104"
+        stroke="#5AAAFF" stroke-width="16" stroke-linecap="round"/>
+
+  <!-- 分针：指向 2 点方向 -->
+  <line x1="128" y1="128" x2="166" y2="96"
+        stroke="#5AAAFF" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- 中心轴 -->
+  <circle cx="128" cy="128" r="11" fill="#5AAAFF"/>
+</svg>

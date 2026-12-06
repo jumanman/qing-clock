@@ -1,0 +1,32 @@
+name: 功能建议
+description: 提出新功能或改进建议
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢建议。请说明使用场景，这比直接描述实现方式更有帮助。
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 你在什么情况下需要这个功能
+      placeholder: |
+        我在全屏演示时希望时钟只显示时分，不显示秒和毫秒，避免吸引听众注意。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的效果
+      description: 你希望程序如何表现
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的替代方案
+      description: 是否尝试过其他做法，或现有功能为何不能满足

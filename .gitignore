@@ -1,0 +1,30 @@
+# 构建产物
+build/
+dist/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+*.bmp
+
+# 运行时生成的配置文件
+settings.ini
+
+# Visual Studio 用户级文件
+.vs/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# AI 助手的本地工作记忆，只保留在本机，不进仓库
+.ai/

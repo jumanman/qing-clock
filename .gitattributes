@@ -1,0 +1,29 @@
+# 统一按文本处理，由 Git 自动识别二进制文件
+* text=auto
+
+# 源码与文档使用 LF，保证跨平台一致性
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.hpp   text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+LICENSE        text eol=lf
+
+# Windows 批处理必须使用 CRLF，否则 cmd 解析会出错
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# 配置文件在 Windows 下使用 CRLF
+*.ini   text eol=crlf
+
+# 二进制文件不做行尾转换
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.exe   binary
+*.dll   binary

@@ -1,0 +1,74 @@
+name: Build
+
+# 日常提交与 PR 的编译验证。
+# 发布走 Release 工作流（推标签触发），两者互斥：
+# release.bat 只推送标签，不再推送分支，因此不会同时启动两个工作流。
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 编译验证
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 编译（/W4 视为错误）
+        shell: pwsh
+        run: |
+          # windows-latest 镜像已预装 Visual Studio，直接定位 vcvars64.bat 初始化环境
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            Write-Error "未找到 vswhere，runner 环境异常"
+            exit 1
+          }
+
+          $vsPath = & $vswhere -latest -products * `
+                     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                     -property installationPath
+
+          if (-not $vsPath) {
+            Write-Error "未找到 Visual Studio C++ 生成工具"
+            exit 1
+          }
+
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          Write-Host "使用编译环境: $vcvars"
+
+          # 输出目录必须先存在，否则 cl 无法写入 obj（fatal error C1083）
+          New-Item -ItemType Directory -Path build -Force | Out-Null
+
+          # 在 cmd 中初始化环境并编译，把警告当作错误
+          $buildCmd = "call `"$vcvars`" >nul && cl /nologo /std:c++17 /utf-8 /EHsc " +
+                      "/W4 /WX /O2 /DUNICODE /D_UNICODE main.cpp " +
+                      "/Fo:build\main.obj /Fe:build\LightClock.exe /link /SUBSYSTEM:WINDOWS"
+
+          cmd /c $buildCmd
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "编译失败，退出码 $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: 确认产物存在
+        shell: pwsh
+        run: |
+          $exe = "build\LightClock.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "未生成可执行文件"
+            exit 1
+          }
+          $size = (Get-Item $exe).Length
+          Write-Host "构建成功，产物大小: $size 字节"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightClock-x64
+          path: build/LightClock.exe
+          if-no-files-found: error
