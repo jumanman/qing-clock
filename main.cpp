@@ -58,7 +58,11 @@ const wchar_t* const kRunValue  = L"LightClock";
 const wchar_t* const kRunValueLegacy = L"FloatingMillisecondClock";
 
 const UINT_PTR kTimerRedraw = 1;
-const int      kRedrawMs    = 10;      // 刷新间隔，约 100 帧/秒
+// 刷新间隔随「显示毫秒」联动。毫秒要高频刷新才平滑；
+// 只显示到秒时时间每秒才变一次，用低频定时器即可，
+// 配合脏检查可把无变化的重绘全部省掉。
+const int      kRedrawMsWithMs   = 10;    // 显示毫秒：约 100 帧/秒
+const int      kRedrawMsNoMs     = 200;   // 不显示毫秒：5 帧/秒，足以对准秒跳变
 const int      kHotkeyLock  = 0x4C4B;
 
 // 托盘图标
@@ -83,16 +87,27 @@ const int kFontCount   = static_cast<int>(_countof(kFontSizes));
 const int kAlphaLevels[] = { 255, 220, 180, 140, 100, 60 };
 const int kAlphaCount    = static_cast<int>(_countof(kAlphaLevels));
 
+// 配色。集中在此便于统一调整主题，避免散落在绘制代码里的魔法数字。
+const BYTE kColorBgR = 18,  kColorBgG = 20,  kColorBgB = 26;   // 背景底色
+const BYTE kColorBorderR = 110, kColorBorderG = 120, kColorBorderB = 140; // 边框
+const BYTE kColorTimeR = 240, kColorTimeG = 245, kColorTimeB = 250;       // 时间文字
+const BYTE kColorDateR = 165, kColorDateG = 175, kColorDateB = 190;       // 日期文字
+const BYTE kColorHighlightR = 90, kColorHighlightG = 170, kColorHighlightB = 255; // 激活高亮
+// 日期文字透明度与背景透明度基线的加成，保持原视觉比例
+const BYTE kDateTextAlpha    = 210;
+const BYTE kBorderAlphaBoost = 30;
+
+// 菜单命令 ID。顺序与菜单中出现的顺序一致，退出永远在最后。
 enum MenuCommand : UINT {
     kCmdShowDate = 1001,
     kCmdShowWeek,
+    kCmdShowMs,
     kCmdHour24,
     kCmdTopmost,
     kCmdLock,
     kCmdAutoStart,
     kCmdResetPos,
     kCmdExit,
-    kCmdShowMs,
     kCmdFontBase  = 1100,
     kCmdAlphaBase = 1200,
 };
@@ -179,6 +194,26 @@ struct Layout {
 Layout g_layout;
 bool   g_layoutDirty = true;
 
+// 绘制脏检查：记录上一帧实际画出的内容与外观参数。
+// 若本帧与上一帧完全相同，说明画面不会有任何变化，
+// 直接跳过整帧绘制与 UpdateLayeredWindow 提交。
+struct PaintKey {
+    wchar_t time[64];
+    wchar_t date[96];
+    int     fontPx;
+    int     bgAlpha;
+    POINT   pos;        // 位置变化也要重新提交，否则窗口不会移动
+    bool    valid;      // false 表示尚未绘制过
+};
+
+PaintKey g_lastPaint {};
+
+// 背景圆角路径缓存。只随窗口尺寸变化，尺寸不变时复用同一份路径。
+// 用指针延迟创建：GDI+ 全局对象不能在 GdiplusStartup 之前构造。
+Gdiplus::GraphicsPath* g_bgPath = nullptr;
+int g_bgPathWidth  = 0;
+int g_bgPathHeight = 0;
+
 // 绘制用的 GDI+ 对象缓存。Paint 每秒执行约 100 次，这些对象每帧重建
 // 会产生大量临时资源，且参数固定不变，因此只创建一次。
 Gdiplus::StringFormat* g_textFormat = nullptr;
@@ -198,6 +233,11 @@ void FreePaintResources()
 {
     delete g_textFormat;
     g_textFormat = nullptr;
+
+    delete g_bgPath;
+    g_bgPath = nullptr;
+    g_bgPathWidth = 0;
+    g_bgPathHeight = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,10 +247,20 @@ void FreePaintResources()
 const wchar_t* const kIniSection = L"Settings";
 const wchar_t* const kIniName    = L"settings.ini";
 
+// 配置文件路径缓冲区大小。定义在此统一 GetIniPath 的输入与输出契约，
+// 避免调用方各自写不同尺寸造成困惑。
+const size_t kIniPathCch = MAX_PATH * 2;
+
 // 取 exe 所在目录下的 settings.ini 完整路径
+// 取 exe 所在目录下的 settings.ini 完整路径。
+// 要求 buf 至少 kIniPathCch 个 wchar_t。
 bool GetIniPath(wchar_t* buf, size_t cch)
 {
-    wchar_t path[MAX_PATH] = {};
+    if (cch < kIniPathCch) {
+        return false;
+    }
+
+    wchar_t path[kIniPathCch] = {};
     const DWORD n = GetModuleFileNameW(nullptr, path, _countof(path));
     if (n == 0 || n >= _countof(path)) {
         return false;
@@ -263,7 +313,7 @@ void WriteIniValue(const wchar_t* iniPath, const wchar_t* key, int value)
 
 void LoadSettings()
 {
-    wchar_t ini[MAX_PATH * 2] = {};
+    wchar_t ini[kIniPathCch] = {};
     if (!GetIniPath(ini, _countof(ini))) {
         return;
     }
@@ -288,7 +338,7 @@ void LoadSettings()
 
 void SaveSettings()
 {
-    wchar_t ini[MAX_PATH * 2] = {};
+    wchar_t ini[kIniPathCch] = {};
     if (!GetIniPath(ini, _countof(ini))) {
         return;
     }
@@ -478,6 +528,9 @@ Gdiplus::Font* CreateFontSafe(const wchar_t* family, const wchar_t* fallback, fl
 // 此时按比例缩小，保证整个窗口始终完整可见。1.0 表示不缩放。
 float g_fitScale = 1.0f;
 
+// 缩放下限。再小就没法阅读了，宁可有轻微裁切也不再缩。
+const float kMinFitScale = 0.4f;
+
 // 按指定 DPI 重建字体。dpi 传 0 时取窗口所在显示器的实际 DPI，
 // 这样跨不同缩放的显示器拖动后字号仍与系统一致。
 void RebuildFonts(UINT dpi = 0)
@@ -600,30 +653,33 @@ void UpdateLayoutIfNeeded()
         measure.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
 
         // 字号档位固定，靠缩放系数适配小屏幕或高缩放：窗口超出所在显示器
-        // 工作区时逐步缩小，直到完整可见或触到下限。
+        // 工作区时需要按比例缩小，保证整个窗口完整可见。
         const RECT workArea = GetWorkAreaAt(g_pos);
         const int availW = static_cast<int>(workArea.right - workArea.left);
         const int availH = static_cast<int>(workArea.bottom - workArea.top);
 
-        // 每次都从 1.0 起算，避免反复缩放后系数一路变小。
-        // 若上一轮曾缩放过，字体仍是按旧系数建的，需先按 1.0 重建再测量。
+        // 先按 1.0 测一次，确认是否需要缩放。
+        // 若上一轮曾缩放过，字体仍是按旧系数建的，需先重建回 1.0。
         if (g_fitScale != 1.0f) {
             g_fitScale = 1.0f;
             RebuildFonts();
         }
+        ComputeLayout(measure, &g_layout);
 
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            ComputeLayout(measure, &g_layout);
-            if ((g_layout.width <= availW && g_layout.height <= availH) ||
-                g_fitScale <= 0.4f) {
-                break;
+        // 只在确实超限时才缩放。缩放系数按超出比例直接算出，
+        // 避免逐次乘以 0.85 反复重建字体。
+        if (g_layout.width > availW || g_layout.height > availH) {
+            float ratio = 1.0f;
+            if (availW > 0 && g_layout.width > availW) {
+                ratio = min(ratio, static_cast<float>(availW) / g_layout.width);
             }
-            g_fitScale = max(0.4f, g_fitScale * 0.85f);
-            RebuildFonts();
-        }
+            if (availH > 0 && g_layout.height > availH) {
+                ratio = min(ratio, static_cast<float>(availH) / g_layout.height);
+            }
 
-        // 循环最后一次改过缩放系数时，布局还是旧系数测的，需要重测对齐
-        if (g_fitScale != 1.0f) {
+            // 留一点余量，避免浮点取整后仍超出边界；同时不低于下限
+            g_fitScale = max(kMinFitScale, ratio * 0.98f);
+            RebuildFonts();
             ComputeLayout(measure, &g_layout);
         }
     }
@@ -777,56 +833,7 @@ void Paint()
         return;
     }
 
-    wchar_t timeBuf[64] = {};
-    wchar_t dateBuf[96] = {};
-    // 同一帧内只取一次时间，保证时间行与日期行严格对应同一时刻
-    SYSTEMTIME now {};
-    GetLocalPreciseTime(&now);
-    BuildTimeText(now, timeBuf, _countof(timeBuf));
-    BuildDateText(now, dateBuf, _countof(dateBuf));
-
-    Gdiplus::Graphics& g = *g_gfx;
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-    g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
-    const float w = static_cast<float>(g_layout.width);
-    const float h = static_cast<float>(g_layout.height);
-    const float inset = 0.5f;
-
-    Gdiplus::GraphicsPath background;
-    AddRoundRect(&background, inset, inset, w - inset * 2.0f, h - inset * 2.0f,
-                 min(w, h) * 0.24f);
-
-    Gdiplus::SolidBrush backBrush(Gdiplus::Color(
-        static_cast<BYTE>(g_cfg.bgAlpha), 18, 20, 26));
-    g.FillPath(&backBrush, &background);
-
-    if (g_cfg.bgAlpha > 30) {
-        Gdiplus::Pen border(Gdiplus::Color(
-            static_cast<BYTE>(min(255, g_cfg.bgAlpha + 30)), 110, 120, 140), 1.0f);
-        g.DrawPath(&border, &background);
-    }
-
-    // 被另一个进程激活时，用明亮的粗边框提示窗口位置
-    if (g_highlightUntil != 0) {
-        if (GetTickCount64() < g_highlightUntil) {
-            Gdiplus::Pen highlight(Gdiplus::Color(255, 90, 170, 255), 3.0f);
-            g.DrawPath(&highlight, &background);
-        } else {
-            g_highlightUntil = 0;
-        }
-    }
-
-    Gdiplus::SolidBrush timeBrush(Gdiplus::Color(255, 240, 245, 250));
-    g.DrawString(timeBuf, -1, g_fontTime, g_layout.timeRect, g_textFormat, &timeBrush);
-
-    if (dateBuf[0] != L'\0') {
-        Gdiplus::SolidBrush dateBrush(Gdiplus::Color(210, 165, 175, 190));
-        g.DrawString(dateBuf, -1, g_fontDate, g_layout.dateRect, g_textFormat, &dateBrush);
-    }
-
+    // 位置初始化必须早于脏检查：首次绘制要先把位置落到配置或默认位置
     if (!g_posReady) {
         if (g_cfg.hasPos) {
             g_pos.x = g_cfg.posX;
@@ -855,17 +862,144 @@ void Paint()
         SaveSettings();
     }
 
+    wchar_t timeBuf[64] = {};
+    wchar_t dateBuf[96] = {};
+    // 同一帧内只取一次时间，保证时间行与日期行严格对应同一时刻
+    SYSTEMTIME now {};
+    GetLocalPreciseTime(&now);
+    BuildTimeText(now, timeBuf, _countof(timeBuf));
+    BuildDateText(now, dateBuf, _countof(dateBuf));
+
+    // 脏检查：内容、外观与位置都没变时不重绘。
+    // 高亮进行中要持续刷新，以便高亮边框到期后能被擦除。
+    const bool highlightActive = (g_highlightUntil != 0);
+    const bool sameAsLast =
+        g_lastPaint.valid &&
+        !g_layoutDirty &&
+        g_cfg.fontPx  == g_lastPaint.fontPx &&
+        g_cfg.bgAlpha == g_lastPaint.bgAlpha &&
+        g_pos.x == g_lastPaint.pos.x &&
+        g_pos.y == g_lastPaint.pos.y &&
+        wcscmp(timeBuf, g_lastPaint.time) == 0 &&
+        wcscmp(dateBuf, g_lastPaint.date) == 0;
+
+    if (sameAsLast && !highlightActive) {
+        return;
+    }
+
+    Gdiplus::Graphics& g = *g_gfx;
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+    const float w = static_cast<float>(g_layout.width);
+    const float h = static_cast<float>(g_layout.height);
+    const float inset = 0.5f;
+
+    // 背景路径只依赖窗口尺寸，尺寸不变时复用，避免每帧重算四个圆角弧
+    if (g_bgPath == nullptr) {
+        g_bgPath = new Gdiplus::GraphicsPath();
+        g_bgPathWidth = 0;
+        g_bgPathHeight = 0;
+    }
+    if (g_bgPathWidth != g_layout.width || g_bgPathHeight != g_layout.height) {
+        g_bgPath->Reset();
+        AddRoundRect(g_bgPath, inset, inset, w - inset * 2.0f, h - inset * 2.0f,
+                     min(w, h) * 0.24f);
+        g_bgPathWidth  = g_layout.width;
+        g_bgPathHeight = g_layout.height;
+    }
+    const Gdiplus::GraphicsPath& background = *g_bgPath;
+
+    Gdiplus::SolidBrush backBrush(Gdiplus::Color(
+        static_cast<BYTE>(g_cfg.bgAlpha), kColorBgR, kColorBgG, kColorBgB));
+    g.FillPath(&backBrush, &background);
+
+    if (g_cfg.bgAlpha > 30) {
+        Gdiplus::Pen border(Gdiplus::Color(
+            static_cast<BYTE>(min(255, g_cfg.bgAlpha + kBorderAlphaBoost)),
+            kColorBorderR, kColorBorderG, kColorBorderB), 1.0f);
+        g.DrawPath(&border, &background);
+    }
+
+    // 被另一个进程激活时，用明亮的粗边框提示窗口位置
+    if (g_highlightUntil != 0) {
+        if (GetTickCount64() < g_highlightUntil) {
+            Gdiplus::Pen highlight(Gdiplus::Color(255,
+                kColorHighlightR, kColorHighlightG, kColorHighlightB), 3.0f);
+            g.DrawPath(&highlight, &background);
+        } else {
+            g_highlightUntil = 0;
+        }
+    }
+
+    Gdiplus::SolidBrush timeBrush(Gdiplus::Color(255,
+        kColorTimeR, kColorTimeG, kColorTimeB));
+    g.DrawString(timeBuf, -1, g_fontTime, g_layout.timeRect, g_textFormat, &timeBrush);
+
+    if (dateBuf[0] != L'\0') {
+        Gdiplus::SolidBrush dateBrush(Gdiplus::Color(kDateTextAlpha,
+            kColorDateR, kColorDateG, kColorDateB));
+        g.DrawString(dateBuf, -1, g_fontDate, g_layout.dateRect, g_textFormat, &dateBrush);
+    }
+
     HDC screen = GetCachedScreenDC();
     POINT dst { g_pos.x, g_pos.y };
     POINT src { 0, 0 };
     SIZE size { g_layout.width, g_layout.height };
     BLENDFUNCTION blend { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_hwnd, screen, &dst, &size, g_memDC, &src, 0, &blend, ULW_ALPHA);
+
+    // 记录本帧内容与外观，供下一次脏检查比对
+    wcscpy_s(g_lastPaint.time, timeBuf);
+    wcscpy_s(g_lastPaint.date, dateBuf);
+    g_lastPaint.fontPx  = g_cfg.fontPx;
+    g_lastPaint.bgAlpha = g_cfg.bgAlpha;
+    g_lastPaint.pos     = g_pos;
+    g_lastPaint.valid   = true;
 }
 
 // ---------------------------------------------------------------------------
 // 重绘定时器
 // ---------------------------------------------------------------------------
+
+// 当前是否已把系统定时器精度提高到 1ms
+bool g_highResTimer = false;
+
+// 按需提高系统定时器精度。timeBeginPeriod(1) 会把整机定时器分辨率拉到 1ms，
+// 影响其他进程的休眠与唤醒频率，因此只在显示毫秒（需要高频刷新）时启用，
+// 关闭毫秒后立即恢复默认精度。
+void ApplyTimerResolution()
+{
+    const bool want = g_cfg.showMs;
+    if (want == g_highResTimer) {
+        return;
+    }
+
+    if (want) {
+        timeBeginPeriod(1);
+    } else {
+        timeEndPeriod(1);
+    }
+    g_highResTimer = want;
+}
+
+// 当前应使用的刷新间隔。显示毫秒时需要高频刷新才平滑；
+// 只显示到秒时时间每秒才变一次，用低频定时器配合脏检查即可。
+int RedrawIntervalMs()
+{
+    return g_cfg.showMs ? kRedrawMsWithMs : kRedrawMsNoMs;
+}
+
+// 启动或重启重绘定时器。切换毫秒开关后间隔会变，需要重新 SetTimer。
+void RestartRedrawTimer()
+{
+    if (g_hwnd == nullptr) {
+        return;
+    }
+    SetTimer(g_hwnd, kTimerRedraw, static_cast<UINT>(RedrawIntervalMs()), nullptr);
+}
 
 // 窗口隐藏时停掉重绘定时器。分层窗口的 UpdateLayeredWindow 即使不可见也照常
 // 执行绘制与合成，10ms 一次的刷新会白白占用 CPU。
@@ -876,7 +1010,7 @@ void SetRedrawEnabled(bool enabled)
     }
 
     if (enabled) {
-        SetTimer(g_hwnd, kTimerRedraw, kRedrawMs, nullptr);
+        RestartRedrawTimer();
     } else {
         KillTimer(g_hwnd, kTimerRedraw);
     }
@@ -1223,6 +1357,9 @@ void HandleMenuCommand(UINT id)
     case kCmdShowMs:
         g_cfg.showMs = !g_cfg.showMs;
         g_layoutDirty = true;
+        // 刷新间隔与系统定时器精度都随毫秒开关变化
+        ApplyTimerResolution();
+        RestartRedrawTimer();
         break;
     case kCmdHour24:
         g_cfg.hour24 = !g_cfg.hour24;
@@ -1279,7 +1416,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     switch (msg) {
     case WM_CREATE:
         g_hwnd = hwnd;
-        SetTimer(hwnd, kTimerRedraw, kRedrawMs, nullptr);
+        RestartRedrawTimer();
         g_hotkeyAvailable =
             RegisterHotKey(hwnd, kHotkeyLock, MOD_CONTROL | MOD_ALT, 'T') != FALSE;
 
@@ -1527,8 +1664,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(g_hwnd);
 
-    // 提高定时器精度，让毫秒刷新更平滑
-    timeBeginPeriod(1);
+    ApplyTimerResolution();
     Paint();
 
     MSG msg {};
@@ -1537,7 +1673,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         DispatchMessageW(&msg);
     }
 
-    timeEndPeriod(1);
+    ApplyTimerResolution();
 
     ReleaseCanvas();
     ReleaseCachedScreenDC();
