@@ -59,10 +59,11 @@ const wchar_t* const kRunValueLegacy = L"FloatingMillisecondClock";
 
 const UINT_PTR kTimerRedraw = 1;
 // 刷新间隔随「显示毫秒」联动。毫秒要高频刷新才平滑；
-// 只显示到秒时时间每秒才变一次，用低频定时器即可，
-// 配合脏检查可把无变化的重绘全部省掉。
+// 只显示到秒时时间每秒才变一次，按「距下一个整秒」动态设置定时器，
+// 既保持低频又能准时跳秒，不会出现固定周期轮询带来的滞后。
 const int      kRedrawMsWithMs   = 10;    // 显示毫秒：约 100 帧/秒
-const int      kRedrawMsNoMs     = 200;   // 不显示毫秒：5 帧/秒，足以对准秒跳变
+// 秒边界对齐时额外留的余量，确保定时器触发时系统时间已跨过整秒
+const int      kSecondAlignSlackMs = 8;
 const int      kHotkeyLock  = 0x4C4B;
 
 // 托盘图标
@@ -251,7 +252,6 @@ const wchar_t* const kIniName    = L"settings.ini";
 // 避免调用方各自写不同尺寸造成困惑。
 const size_t kIniPathCch = MAX_PATH * 2;
 
-// 取 exe 所在目录下的 settings.ini 完整路径
 // 取 exe 所在目录下的 settings.ini 完整路径。
 // 要求 buf 至少 kIniPathCch 个 wchar_t。
 bool GetIniPath(wchar_t* buf, size_t cch)
@@ -872,10 +872,11 @@ void Paint()
 
     // 脏检查：内容、外观与位置都没变时不重绘。
     // 高亮进行中要持续刷新，以便高亮边框到期后能被擦除。
+    // 注意：布局变化（显示日期/星期/毫秒、12-24 小时制）会改变 timeBuf 或
+    // dateBuf 的内容，下面的字符串比较自然会判定为不同，无需额外判断布局脏标记。
     const bool highlightActive = (g_highlightUntil != 0);
     const bool sameAsLast =
         g_lastPaint.valid &&
-        !g_layoutDirty &&
         g_cfg.fontPx  == g_lastPaint.fontPx &&
         g_cfg.bgAlpha == g_lastPaint.bgAlpha &&
         g_pos.x == g_lastPaint.pos.x &&
@@ -985,11 +986,23 @@ void ApplyTimerResolution()
     g_highResTimer = want;
 }
 
-// 当前应使用的刷新间隔。显示毫秒时需要高频刷新才平滑；
-// 只显示到秒时时间每秒才变一次，用低频定时器配合脏检查即可。
+// 当前应使用的刷新间隔。
+// 显示毫秒时需要高频刷新才平滑，用固定 10ms。
+// 只显示到秒时，按「距下一个整秒还有多久」计算，让定时器恰好落在秒边界上。
+// 若用固定周期（如 200ms）轮询，秒边界与周期不同步，实测最多滞后约 200ms。
 int RedrawIntervalMs()
 {
-    return g_cfg.showMs ? kRedrawMsWithMs : kRedrawMsNoMs;
+    if (g_cfg.showMs) {
+        return kRedrawMsWithMs;
+    }
+
+    // 取当前毫秒数，算出到下一整秒的剩余时间
+    SYSTEMTIME now {};
+    GetLocalPreciseTime(&now);
+
+    const int remain = 1000 - static_cast<int>(now.wMilliseconds) + kSecondAlignSlackMs;
+    // 兜底：极端情况下（脏检查导致提前返回）保证间隔在合理范围
+    return (remain > 0 && remain <= 1000 + kSecondAlignSlackMs) ? remain : 1000;
 }
 
 // 启动或重启重绘定时器。切换毫秒开关后间隔会变，需要重新 SetTimer。
@@ -1056,6 +1069,8 @@ HICON           g_trayIcon  = nullptr;
 // 系统共享图标不能 DestroyIcon，用它区分图标来源
 bool            g_trayIconOwned = false;
 bool            g_trayAdded = false;
+// 上一次写入托盘的提示文字，用于跳过内容未变的 NIM_MODIFY 调用
+wchar_t         g_trayTip[128] = {};
 
 // 托盘菜单命令。设置项与窗口菜单共用 MenuCommand 的 1000 段，
 // 这里只保留托盘独有的两项，避免同一功能出现两套命令 ID。
@@ -1078,12 +1093,21 @@ void UpdateTrayTip()
     BuildTimeText(now, timeText, _countof(timeText));
     BuildDateText(now, dateText, _countof(dateText));
 
+    wchar_t tip[128] = {};
     if (dateText[0] != L'\0') {
-        swprintf_s(g_nid.szTip, L"%s\n%s", timeText, dateText);
+        swprintf_s(tip, L"%s\n%s", timeText, dateText);
     } else {
-        swprintf_s(g_nid.szTip, L"%s", timeText);
+        swprintf_s(tip, L"%s", timeText);
     }
 
+    // 内容与上次相同时跳过系统调用。托盘提示每秒刷新一次，
+    // 关闭毫秒或隐藏日期后内容并非每秒都变，无谓的 NIM_MODIFY 可以省掉。
+    if (wcscmp(tip, g_trayTip) == 0) {
+        return;
+    }
+    wcscpy_s(g_trayTip, tip);
+
+    swprintf_s(g_nid.szTip, L"%s", tip);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
@@ -1104,6 +1128,10 @@ bool AddTrayIcon(HWND hwnd)
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = kMsgTray;
     g_nid.hIcon = g_trayIcon;
+
+    // 新建托盘图标时清空提示缓存，否则首次 UpdateTrayTip 可能因内容相同被跳过，
+    // 导致 szTip 保持为空。
+    g_trayTip[0] = L'\0';
 
     wchar_t timeText[64] = {};
     SYSTEMTIME now {};
@@ -1233,6 +1261,10 @@ void ToggleLock()
 
 void ResetPosition()
 {
+    // 先确保布局是最新的：刚改过字号或显示项时 g_layout.width 可能还是旧值，
+    // 用旧宽度算出的复位位置会偏移。
+    UpdateLayoutIfNeeded();
+
     // 复位到光标所在显示器，而不是固定的主屏
     POINT cursor {};
     GetCursorPos(&cursor);
@@ -1438,6 +1470,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // 兜底：窗口被系统或其它途径隐藏时不绘制
             if (IsWindowVisible(hwnd)) {
                 Paint();
+                // 关闭毫秒时刷新间隔是动态计算的（对齐到下一个整秒），
+                // 每次触发后都要按新的剩余时间重设，否则会沿用旧间隔。
+                if (!g_cfg.showMs) {
+                    RestartRedrawTimer();
+                }
             }
         } else if (wParam == kTimerTray) {
             UpdateTrayTip();
@@ -1548,10 +1585,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DPICHANGED: {
-        // 跨不同缩放的显示器移动时，系统发来新 DPI。按新 DPI 重建字体并重算布局，
-        // 否则字号会按旧显示器的比例渲染，在 150% 屏上明显偏小且模糊。
-        const UINT newDpi = HIWORD(wParam);
-        RebuildFonts(newDpi);
+        // 跨不同缩放的显示器移动时系统发来新 DPI。
+        // 这里只置布局脏标记交给 Paint 统一处理：UpdateLayoutIfNeeded 会通过
+        // GetDpiForWindow 取到窗口当前的最新 DPI 并按需重建字体，
+        // 因此不必在此直接调用 RebuildFonts，避免重复创建字体对象。
         g_layoutDirty = true;
 
         // 系统同时给出建议的新窗口位置与尺寸。窗口是 WS_POPUP 且尺寸完全由

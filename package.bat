@@ -57,7 +57,7 @@ if errorlevel 1 (
 )
 
 pushd "%ROOT%"
-cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /O2 /DUNICODE /D_UNICODE main.cpp /Fo"%OUT%\x64-main.obj" /Fe"%OUT%\x64-LightClock.exe" /link /SUBSYSTEM:WINDOWS /PDBALTPATH:%%_PDB%% /RELEASE
+cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /O2 /DUNICODE /D_UNICODE /c main.cpp /Fo"%OUT%\x64-main.obj"
 set "X64_RESULT=!errorlevel!"
 popd
 
@@ -77,7 +77,7 @@ if errorlevel 1 (
 )
 
 pushd "%ROOT%"
-cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /O2 /DUNICODE /D_UNICODE main.cpp /Fo"%OUT%\x86-main.obj" /Fe"%OUT%\x86-LightClock.exe" /link /SUBSYSTEM:WINDOWS /PDBALTPATH:%%_PDB%% /RELEASE
+cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /O2 /DUNICODE /D_UNICODE /c main.cpp /Fo"%OUT%\x86-main.obj"
 set "X86_RESULT=!errorlevel!"
 popd
 
