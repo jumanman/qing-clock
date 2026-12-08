@@ -142,10 +142,12 @@ locked=0
 > 否则 `GetPrivateProfileStringW` 在中文路径下可能读取失败。
 
 程序不使用注册表保存配置。唯一例外是「开机自动启动」，
-因为 Windows 启动项只能通过注册表 Run 键实现，开启时写入、关闭时自动删除：
+因为 Windows 启动项只能通过注册表 Run 键实现，开启时写入、关闭时自动删除。
+自启项的值名归入本项目自己的层级 `JMM\LightClock`：
 
 ```
 HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
+    JMM\LightClock = "<程序完整路径>"
 ```
 
 ## 实现要点

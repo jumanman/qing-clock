@@ -50,12 +50,11 @@ const wchar_t* const kClassName = L"FloatingLightClock";
 const wchar_t* const kAppTitle  = L"轻-Clock";
 // 单实例互斥量名称，带 Local\ 前缀限定在当前登录会话内
 const wchar_t* const kMutexName = L"Local\\LightClock.SingleInstance";
-// 开机自启只能通过注册表 Run 键实现，配置项本身存在 exe 同目录的 settings.ini
+// 开机自启只能通过注册表 Run 键实现，配置项本身存在 exe 同目录的 settings.ini。
+// Run 键是 Windows 固定扫描的位置，不能更换；但值名可以归入自己的层级，
+// 这里用 "JMM\LightClock" 作为值名，让自启项在注册表中按 JMM\<软件名> 归类。
 const wchar_t* const kRunPath   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const wchar_t* const kRunValue  = L"LightClock";
-// 程序更名前的自启项名称。老版本用它写入，升级后需要清掉，
-// 否则注册表里会留下指向旧路径的失效项。
-const wchar_t* const kRunValueLegacy = L"FloatingMillisecondClock";
+const wchar_t* const kRunValue  = L"JMM\\LightClock";
 
 const UINT_PTR kTimerRedraw = 1;
 // 刷新间隔随「显示毫秒」联动。毫秒要高频刷新才平滑；
@@ -405,21 +404,6 @@ void ApplyAutoStart()
         RegDeleteValueW(key, kRunValue);
     }
 
-    RegCloseKey(key);
-}
-
-// 清理更名前的旧自启项。
-// 旧项指向旧 exe 路径，升级后若不清掉，用户会看到菜单里「开机自动启动」未勾选，
-// 但开机仍被旧项拉起来，且旧项本身可能已失效。
-void RemoveLegacyAutoStart()
-{
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunPath, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-        return;
-    }
-
-    // 删除不存在的值会返回 ERROR_FILE_NOT_FOUND，属正常情况，无需处理
-    RegDeleteValueW(key, kRunValueLegacy);
     RegCloseKey(key);
 }
 
@@ -1657,8 +1641,6 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     InitPaintResources();
 
     LoadSettings();
-    // 先清理更名前的旧自启项，再读取当前状态，避免读到残留的旧值
-    RemoveLegacyAutoStart();
     g_cfg.autoStart = IsAutoStartEnabled();
     RebuildFonts();
 
